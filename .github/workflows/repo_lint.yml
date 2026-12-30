@@ -1,0 +1,42 @@
+name: Repo lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Internal references resolve
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          failed = False
+          for f in pathlib.Path(".").rglob("*.md"):
+              if f.name == "CHANGELOG.md":
+                  continue  # changelogs legitimately reference historical files
+              text = f.read_text(encoding="utf-8")
+              for ref in re.findall(r"`([A-Za-z0-9_./-]+\.(?:md|txt|py|sql|yml))`", text):
+                  if ref.startswith("<"):
+                      continue
+                  if not (pathlib.Path(ref).exists() or (f.parent / ref).exists()):
+                      print(f"[FAIL] {f}: broken internal reference `{ref}`")
+                      failed = True
+          sys.exit(1 if failed else 0)
+          PY
+
+      - name: Forbidden terms scan
+        run: |
+          found=0
+          while IFS= read -r term; do
+            [ -z "$term" ] && continue
+            if grep -rniI --exclude-dir=.git --exclude=forbidden_terms.txt -F "$term" .; then
+              echo "[FAIL] Forbidden term found: $term"
+              found=1
+            fi
+          done < <(grep -v '^#' ci/forbidden_terms.txt | grep -v '^$' || true)
+          exit $found
