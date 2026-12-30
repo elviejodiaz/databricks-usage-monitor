@@ -1,0 +1,13 @@
+# Forbidden terms — one term per line. CI (.github/workflows/repo_lint.yml)
+# fails when any term matches repo content. Lines starting with # are comments.
+#
+# This repo is public: no company names, client names, real hostnames or real
+# IDs (workspace, account, warehouse, run, job, cluster, endpoint) may be
+# committed. Generic secret-shape patterns are safe to keep.
+password=
+secret_key
+api_key=
+Bearer 
+dapi
+AKIA
+xoxb-

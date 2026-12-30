@@ -1,0 +1,949 @@
+{
+  "datasets": [
+    {
+      "name": "ds_daily",
+      "displayName": "Daily DBUs by product and category",
+      "queryLines": [
+        "WITH daily AS (\n",
+        "  SELECT usage_date,\n",
+        "         billing_origin_product,\n",
+        "         CASE\n",
+        "           WHEN billing_origin_product = 'GENIE'\n",
+        "                AND usage_metadata.genie.surface IN ('GENIE_CODE', 'GENIE_CODE_CLI')\n",
+        "                AND usage_metadata.genie.model_selection = 'GENIE_MODE'\n",
+        "                THEN 'Genie Code (allowance)'\n",
+        "           WHEN billing_origin_product = 'GENIE'\n",
+        "                AND sku_name != 'GENIE_FREE_USAGE'\n",
+        "                AND (usage_metadata.genie.model_selection IS NULL\n",
+        "                     OR usage_metadata.genie.model_selection != 'GENIE_MODE')\n",
+        "                THEN 'Genie billed (metered)'\n",
+        "           WHEN billing_origin_product = 'GENIE'\n",
+        "                AND usage_metadata.genie.surface IN ('GENIE_ONE', 'GENIE_AGENTS')\n",
+        "                THEN 'Genie promo (free)'\n",
+        "           WHEN billing_origin_product = 'GENIE'\n",
+        "                THEN 'Genie (other)'\n",
+        "           ELSE 'Fair-use compute'\n",
+        "         END AS usage_category,\n",
+        "         SUM(usage_quantity) AS dbus\n",
+        "  FROM system.billing.usage\n",
+        "  WHERE usage_date >= current_date() - INTERVAL 60 DAYS\n",
+        "    AND usage_unit = 'DBU'\n",
+        "  GROUP BY usage_date, billing_origin_product, usage_category\n",
+        ")\n",
+        "SELECT usage_date,\n",
+        "       billing_origin_product,\n",
+        "       usage_category,\n",
+        "       dbus\n",
+        "FROM daily\n",
+        "ORDER BY usage_date"
+      ]
+    },
+    {
+      "name": "ds_mtd",
+      "displayName": "Month-to-date DBU counters",
+      "queryLines": [
+        "WITH mtd AS (\n",
+        "  SELECT SUM(CASE WHEN billing_origin_product = 'GENIE'\n",
+        "                     AND usage_metadata.genie.surface IN ('GENIE_CODE', 'GENIE_CODE_CLI')\n",
+        "                     AND usage_metadata.genie.model_selection = 'GENIE_MODE'\n",
+        "                     AND identity_metadata.run_as = COALESCE(NULLIF(:genie_user_id, ''), identity_metadata.run_as)\n",
+        "                  THEN usage_quantity ELSE 0 END) AS mtd_allowance_dbus,\n",
+        "         SUM(CASE WHEN billing_origin_product = 'GENIE'\n",
+        "                     AND sku_name != 'GENIE_FREE_USAGE'\n",
+        "                     AND (usage_metadata.genie.model_selection IS NULL\n",
+        "                          OR usage_metadata.genie.model_selection != 'GENIE_MODE')\n",
+        "                  THEN usage_quantity ELSE 0 END) AS mtd_billed_genie_dbus,\n",
+        "         SUM(CASE WHEN billing_origin_product = 'GENIE'\n",
+        "                     AND usage_metadata.genie.surface IN ('GENIE_ONE', 'GENIE_AGENTS')\n",
+        "                  THEN usage_quantity ELSE 0 END) AS mtd_genie_promo_dbus\n",
+        "  FROM system.billing.usage\n",
+        "  WHERE usage_date >= date_trunc('month', current_date())\n",
+        "    AND usage_date <= current_date()\n",
+        "    AND usage_unit = 'DBU'\n",
+        ")\n",
+        "SELECT mtd_allowance_dbus,\n",
+        "       CAST(:allowance AS DECIMAL(10,2)) AS allowance_dbu,\n",
+        "       mtd_allowance_dbus / CAST(:allowance AS DECIMAL(10,2)) AS pct_of_allowance,\n",
+        "       ROUND(mtd_allowance_dbus / DAY(current_date())\n",
+        "             * DAY(last_day(current_date())), 3) AS projected_month_end_dbus,\n",
+        "       DAY(last_day(current_date())) - DAY(current_date()) AS days_left_in_month,\n",
+        "       mtd_billed_genie_dbus,\n",
+        "       CASE WHEN mtd_billed_genie_dbus > 0\n",
+        "            THEN 'METERED USAGE - REVIEW'\n",
+        "            ELSE 'OK (0 billed)' END AS billed_status,\n",
+        "       mtd_genie_promo_dbus\n",
+        "FROM mtd"
+      ],
+      "parameters": [
+        {
+          "displayName": "Monthly DBU allowance",
+          "keyword": "allowance",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "150"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "displayName": "Genie run-as identity UUID (optional; empty matches all identities)",
+          "keyword": "genie_user_id",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": ""
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ds_cumulative",
+      "displayName": "Cumulative month-to-date allowance DBUs",
+      "queryLines": [
+        "WITH daily AS (\n",
+        "  SELECT usage_date,\n",
+        "         SUM(usage_quantity) AS dbus\n",
+        "  FROM system.billing.usage\n",
+        "  WHERE usage_date >= date_trunc('month', current_date())\n",
+        "    AND usage_date <= current_date()\n",
+        "    AND usage_unit = 'DBU'\n",
+        "    AND billing_origin_product = 'GENIE'\n",
+        "    AND usage_metadata.genie.surface IN ('GENIE_CODE', 'GENIE_CODE_CLI')\n",
+        "    AND usage_metadata.genie.model_selection = 'GENIE_MODE'\n",
+        "    AND identity_metadata.run_as = COALESCE(NULLIF(:genie_user_id, ''), identity_metadata.run_as)\n",
+        "  GROUP BY usage_date\n",
+        ")\n",
+        "SELECT usage_date,\n",
+        "       SUM(dbus) OVER (ORDER BY usage_date) AS cumulative_dbus,\n",
+        "       CAST(:allowance AS DECIMAL(10,2)) AS allowance_dbu\n",
+        "FROM daily"
+      ],
+      "parameters": [
+        {
+          "displayName": "Monthly DBU allowance",
+          "keyword": "allowance",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "150"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "displayName": "Genie run-as identity UUID (optional; empty matches all identities)",
+          "keyword": "genie_user_id",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": ""
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ds_top_consumers",
+      "displayName": "Top consumers month-to-date",
+      "queryLines": [
+        "WITH mtd AS (\n",
+        "  SELECT billing_origin_product,\n",
+        "         CASE\n",
+        "           WHEN usage_metadata.dlt_pipeline_id IS NOT NULL THEN 'pipeline'\n",
+        "           WHEN usage_metadata.warehouse_id IS NOT NULL THEN 'warehouse'\n",
+        "           WHEN usage_metadata.app_id IS NOT NULL THEN 'app'\n",
+        "           WHEN usage_metadata.job_id IS NOT NULL THEN 'job'\n",
+        "           WHEN usage_metadata.notebook_id IS NOT NULL THEN 'notebook'\n",
+        "           WHEN usage_metadata.genie.surface IS NOT NULL THEN 'genie'\n",
+        "           ELSE 'unattributed'\n",
+        "         END AS resource_type,\n",
+        "         COALESCE(usage_metadata.dlt_pipeline_id, usage_metadata.warehouse_id,\n",
+        "                  usage_metadata.app_id, usage_metadata.job_id,\n",
+        "                  usage_metadata.notebook_id, usage_metadata.genie.surface) AS resource_id,\n",
+        "         COALESCE(usage_metadata.job_name, usage_metadata.notebook_path,\n",
+        "                  usage_metadata.app_name, usage_metadata.run_name,\n",
+        "                  usage_metadata.genie.surface) AS resource_name,\n",
+        "         SUM(usage_quantity) AS dbus\n",
+        "  FROM system.billing.usage\n",
+        "  WHERE usage_date >= date_trunc('month', current_date())\n",
+        "    AND usage_date <= current_date()\n",
+        "    AND usage_unit = 'DBU'\n",
+        "  GROUP BY billing_origin_product, resource_type, resource_id, resource_name\n",
+        ")\n",
+        "SELECT billing_origin_product,\n",
+        "       resource_type,\n",
+        "       resource_id,\n",
+        "       resource_name,\n",
+        "       dbus\n",
+        "FROM mtd\n",
+        "ORDER BY dbus DESC\n",
+        "LIMIT 20"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "overview",
+      "displayName": "Overview",
+      "layout": [
+        {
+          "widget": {
+            "name": "page_title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Free Edition Usage Monitor\n",
+                "Genie Code DBUs tracked against the monthly allowance (default 150 DBUs). Fair-use compute is shown for information only and excluded from the allowance. Data: `system.billing.usage`, DBU records, last 60 days.\n"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "counter_mtd_allowance",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "ds_mtd",
+                  "fields": [
+                    {
+                      "name": "mtd_allowance_dbus",
+                      "expression": "`mtd_allowance_dbus`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "MTD Allowance DBUs (Genie Code)",
+                "showTitle": true,
+                "description": "GENIE_CODE / GENIE_CODE_CLI surfaces, GENIE_MODE selection, counted against the allowance",
+                "showDescription": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "mtd_allowance_dbus",
+                  "displayName": "MTD DBUs",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 3
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "counter_pct_allowance",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "ds_mtd",
+                  "fields": [
+                    {
+                      "name": "pct_of_allowance",
+                      "expression": "`pct_of_allowance`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "% of monthly allowance",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "pct_of_allowance",
+                  "displayName": "% used",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 2,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "counter_projected",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "ds_mtd",
+                  "fields": [
+                    {
+                      "name": "projected_month_end_dbus",
+                      "expression": "`projected_month_end_dbus`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Projected month-end DBUs",
+                "showTitle": true,
+                "description": "MTD / days elapsed * days in month",
+                "showDescription": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "projected_month_end_dbus",
+                  "displayName": "Projected DBUs",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 3
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 2,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "counter_days_left",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "ds_mtd",
+                  "fields": [
+                    {
+                      "name": "days_left_in_month",
+                      "expression": "`days_left_in_month`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Days left in month",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "days_left_in_month",
+                  "displayName": "Days",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "counter_billed",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "ds_mtd",
+                  "fields": [
+                    {
+                      "name": "mtd_billed_genie_dbus",
+                      "expression": "`mtd_billed_genie_dbus`"
+                    },
+                    {
+                      "name": "billed_status",
+                      "expression": "`billed_status`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": {
+                  "value": "Billed Genie DBUs (MTD) - {{ field:billed_status }}",
+                  "fields": [
+                    {
+                      "fieldName": "billed_status",
+                      "queryName": "main"
+                    }
+                  ]
+                },
+                "showTitle": true,
+                "description": "Genie rows billed outside the free-tier SKU; expected 0",
+                "showDescription": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "mtd_billed_genie_dbus",
+                  "displayName": "Billed DBUs",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 3
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 2,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "counter_promo",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "ds_mtd",
+                  "fields": [
+                    {
+                      "name": "mtd_genie_promo_dbus",
+                      "expression": "`mtd_genie_promo_dbus`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Genie One / Agents promo DBUs (MTD)",
+                "showTitle": true,
+                "description": "GENIE_ONE and GENIE_AGENTS surfaces - free promo until 2027-01-31, informational only",
+                "showDescription": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "mtd_genie_promo_dbus",
+                  "displayName": "Promo DBUs",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 3
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 10,
+            "y": 2,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "daily_stack_bar",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "ds_daily",
+                  "fields": [
+                    {
+                      "name": "usage_day",
+                      "expression": "DATE_TRUNC('DAY', `usage_date`)"
+                    },
+                    {
+                      "name": "usage_category",
+                      "expression": "`usage_category`"
+                    },
+                    {
+                      "name": "dbus",
+                      "expression": "SUM(`dbus`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Daily DBUs by category (last 60 days)",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "usage_day",
+                  "displayName": "Date",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fieldName": "dbus",
+                  "displayName": "DBUs",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "fieldName": "usage_category",
+                  "displayName": "Category",
+                  "scale": {
+                    "type": "categorical",
+                    "mappings": [
+                      {
+                        "value": "Genie Code (allowance)",
+                        "color": "#5E2CA5"
+                      },
+                      {
+                        "value": "Genie billed (metered)",
+                        "color": "#C41E3A"
+                      },
+                      {
+                        "value": "Genie promo (free)",
+                        "color": "#43A047"
+                      },
+                      {
+                        "value": "Genie (other)",
+                        "color": "#9E9E9E"
+                      },
+                      {
+                        "value": "Fair-use compute",
+                        "color": "#2C7FB8"
+                      }
+                    ]
+                  }
+                }
+              },
+              "mark": {
+                "layout": "stack"
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 6,
+            "width": 6,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "cumulative_line",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "ds_cumulative",
+                  "fields": [
+                    {
+                      "name": "usage_day",
+                      "expression": "DATE_TRUNC('DAY', `usage_date`)"
+                    },
+                    {
+                      "name": "cumulative_dbus",
+                      "expression": "`cumulative_dbus`"
+                    },
+                    {
+                      "name": "allowance_dbu",
+                      "expression": "`allowance_dbu`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "frame": {
+                "title": "Cumulative MTD allowance DBUs vs monthly allowance",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "usage_day",
+                  "displayName": "Date",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fields": [
+                    {
+                      "fieldName": "cumulative_dbus",
+                      "displayName": "Cumulative DBUs"
+                    },
+                    {
+                      "fieldName": "allowance_dbu",
+                      "displayName": "Monthly allowance"
+                    }
+                  ],
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "mark": {
+                "colors": [
+                  "#5E2CA5",
+                  "#C41E3A"
+                ],
+                "linePatterns": [
+                  "solid",
+                  "dashed"
+                ]
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 6,
+            "width": 6,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "top_consumers_table",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "ds_top_consumers",
+                  "fields": [
+                    {
+                      "name": "billing_origin_product",
+                      "expression": "`billing_origin_product`"
+                    },
+                    {
+                      "name": "resource_type",
+                      "expression": "`resource_type`"
+                    },
+                    {
+                      "name": "resource_name",
+                      "expression": "`resource_name`"
+                    },
+                    {
+                      "name": "resource_id",
+                      "expression": "`resource_id`"
+                    },
+                    {
+                      "name": "dbus",
+                      "expression": "`dbus`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "frame": {
+                "title": "Top consumers (month-to-date, top 20)",
+                "showTitle": true
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "billing_origin_product",
+                    "displayName": "Product"
+                  },
+                  {
+                    "fieldName": "resource_type",
+                    "displayName": "Resource type"
+                  },
+                  {
+                    "fieldName": "resource_name",
+                    "displayName": "Resource name"
+                  },
+                  {
+                    "fieldName": "resource_id",
+                    "displayName": "Resource ID"
+                  },
+                  {
+                    "fieldName": "dbus",
+                    "displayName": "DBUs",
+                    "format": {
+                      "type": "number-plain",
+                      "abbreviation": "none",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 3
+                      }
+                    }
+                  }
+                ],
+                "rowOrder": [
+                  {
+                    "by": "column-reversed",
+                    "field": {
+                      "index": 4
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 14,
+            "width": 12,
+            "height": 8
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
+    },
+    {
+      "name": "global_filters",
+      "displayName": "Global Filters",
+      "layout": [
+        {
+          "widget": {
+            "name": "product_filter",
+            "queries": [
+              {
+                "name": "product_domain_daily",
+                "query": {
+                  "datasetName": "ds_daily",
+                  "fields": [
+                    {
+                      "name": "billing_origin_product",
+                      "expression": "`billing_origin_product`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "product_domain_consumers",
+                "query": {
+                  "datasetName": "ds_top_consumers",
+                  "fields": [
+                    {
+                      "name": "billing_origin_product",
+                      "expression": "`billing_origin_product`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "title": "Product",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "billing_origin_product",
+                    "queryName": "product_domain_daily"
+                  },
+                  {
+                    "fieldName": "billing_origin_product",
+                    "queryName": "product_domain_consumers"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "date_range_filter",
+            "queries": [
+              {
+                "name": "date_range_domain",
+                "query": {
+                  "datasetName": "ds_daily",
+                  "fields": [
+                    {
+                      "name": "usage_date",
+                      "expression": "`usage_date`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-date-range-picker",
+              "frame": {
+                "title": "Date range",
+                "showTitle": true
+              },
+              "selection": {
+                "defaultSelection": {
+                  "range": {
+                    "dataType": "DATE",
+                    "min": {
+                      "value": "now/M/d"
+                    },
+                    "max": {
+                      "value": "now/d"
+                    }
+                  }
+                }
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "usage_date",
+                    "queryName": "date_range_domain"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
+      "layoutVersion": "GRID_V1"
+    }
+  ],
+  "uiSettings": {
+    "theme": {
+      "widgetHeaderAlignment": "ALIGNMENT_UNSPECIFIED"
+    },
+    "applyModeEnabled": false
+  }
+}

@@ -1,0 +1,18 @@
+bundle:
+  name: usage-monitor-deployment
+
+variables:
+  warehouse_id:
+    description: "SQL warehouse id that runs the dashboard datasets. Override at deploy time: databricks bundle deploy --var warehouse_id=<your-warehouse-id>"
+    default: "0000000000000000"
+
+sync:
+  exclude:
+    - src/*.lvdash.json
+
+resources:
+  dashboards:
+    dash_free_edition_usage_monitor:
+      display_name: Free Edition Usage Monitor
+      file_path: src/dashboards/dash_free_edition_usage_monitor.lvdash.json
+      warehouse_id: ${var.warehouse_id}
